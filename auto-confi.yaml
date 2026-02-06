@@ -1,0 +1,251 @@
+---
+# /etc/ansible/auto-confi.yaml
+# RKE2 airgap-ish install from bastion folder: /etc/ansible/install-file/{bin,lib,share}
+# Supports: 1+ masters (rke2-server) and workers (rke2-agent)
+# Token is fetched automatically from the first master and injected into workers config.
+
+- name: Common OS prep for all nodes
+  hosts: all
+  become: yes
+  gather_facts: yes
+
+  vars:
+    # Where your pre-extracted RKE2 artifacts live on bastion (controller)
+    rke2_src_dir: /etc/ansible/install-file
+
+    # Where to stage artifacts on remote nodes
+    rke2_stage_dir: /etc/rancher/rke2
+
+    # Use which IP for node-ip. Default uses ansible_host (from inventory).
+    # If you want to use the detected default interface IP, change to: ansible_default_ipv4.address
+    node_ip_var: ansible_host
+
+    # Basic sysctl for k8s
+    k8s_sysctl_conf: /etc/sysctl.d/99-kubernetes-cri.conf
+
+  tasks:
+    # - name: Update apt cache and upgrade system
+    #   apt:
+    #     update_cache: yes
+    #     upgrade: dist
+
+    # - name: Install base tools
+    #   apt:
+    #     name:
+    #       - curl
+    #       - wget
+    #       - gnupg2
+    #       - software-properties-common
+    #     state: present
+
+    - name: Enable NTP time sync
+      command: timedatectl set-ntp true
+      changed_when: false
+      failed_when: false
+
+    - name: Disable swap (runtime)
+      command: swapoff -a
+      changed_when: false
+      failed_when: false
+
+    - name: Disable swap permanently in /etc/fstab
+      replace:
+        path: /etc/fstab
+        regexp: '^(?!#)(.*\s+swap\s+.*)$'
+        replace: '# \1'
+
+    - name: Load required kernel modules
+      modprobe:
+        name: "{{ item }}"
+        state: present
+      loop:
+        - br_netfilter
+        - overlay
+
+    - name: Persist kernel modules on boot
+      copy:
+        dest: /etc/modules-load.d/k8s.conf
+        content: |
+          br_netfilter
+          overlay
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Configure sysctl for Kubernetes networking
+      copy:
+        dest: "{{ k8s_sysctl_conf }}"
+        content: |
+          net.bridge.bridge-nf-call-iptables  = 1
+          net.ipv4.ip_forward                = 1
+          net.bridge.bridge-nf-call-ip6tables = 1
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Apply sysctl settings
+      command: sysctl --system
+      changed_when: false
+
+    - name: Create staging + config directories
+      file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ rke2_stage_dir }}"
+        - "{{ rke2_stage_dir }}/bin"
+        - "{{ rke2_stage_dir }}/lib"
+        - "{{ rke2_stage_dir }}/share"
+        - /etc/rancher/rke2
+
+    # Copy the already-extracted RKE2 directories from bastion to each node
+    - name: Copy RKE2 bin/ to node
+      copy:
+        src: "{{ rke2_src_dir }}/bin/"
+        dest: "{{ rke2_stage_dir }}/bin/"
+        mode: "0755"
+
+    - name: Copy RKE2 lib/ to node
+      copy:
+        src: "{{ rke2_src_dir }}/lib/"
+        dest: "{{ rke2_stage_dir }}/lib/"
+        mode: "0755"
+
+    - name: Copy RKE2 share/ to node
+      copy:
+        src: "{{ rke2_src_dir }}/share/"
+        dest: "{{ rke2_stage_dir }}/share/"
+        mode: "0755"
+
+    - name: Install rke2 binary to /usr/local/bin
+      copy:
+        src: "{{ rke2_stage_dir }}/bin/rke2"
+        dest: /usr/local/bin/rke2
+        remote_src: yes
+        mode: "0755"
+
+    - name: Install systemd unit + env files
+      copy:
+        src: "{{ rke2_stage_dir }}/lib/systemd/system/"
+        dest: /etc/systemd/system/
+        remote_src: yes
+        mode: "0644"
+
+    - name: systemd daemon-reload
+      systemd:
+        daemon_reload: yes
+
+    - name: Verify rke2 binary
+      command: /usr/local/bin/rke2 --version
+      register: rke2_ver
+      changed_when: false
+
+    - name: Print rke2 version
+      debug:
+        msg: "{{ inventory_hostname }} => {{ rke2_ver.stdout | default('no output') }}"
+
+
+- name: Configure and start RKE2 on masters (control-plane)
+  hosts: masters
+  become: yes
+  gather_facts: yes
+
+  vars:
+    node_ip_var: controlplane
+
+  tasks:
+    - name: Write master config.yaml
+      copy:
+        dest: /etc/rancher/rke2/config.yaml
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          node-ip: {{ hostvars[inventory_hostname][node_ip_var] }}
+          tls-san:
+            - {{ hostvars[inventory_hostname][node_ip_var] }}
+
+    - name: Enable and start rke2-server
+      systemd:
+        name: rke2-server
+        enabled: yes
+        state: started
+
+    - name: Wait for node-token to exist
+      wait_for:
+        path: /var/lib/rancher/rke2/server/node-token
+        timeout: 300
+
+    - name: Read node-token
+      slurp:
+        src: /var/lib/rancher/rke2/server/node-token
+      register: rke2_token_file
+
+    - name: Set token fact (per master host)
+      set_fact:
+        rke2_join_token: "{{ (rke2_token_file.content | b64decode).strip() }}"
+
+    - name: Show token (masked)
+      debug:
+        msg: "Token on {{ inventory_hostname }} loaded (length={{ rke2_join_token | length }})"
+
+
+- name: Configure and start RKE2 on workers
+  hosts: workers
+  become: yes
+  gather_facts: yes
+
+  vars:
+    # first master in group as join target
+    master_host: "{{ groups['masters'][0] }}"
+    master_ip_var: controlplane
+    node_ip_var: worker
+
+    # Network settings you gave (you can change if you want)
+    cni_name: calico
+    cluster_cidr: 10.10.20.0/24
+    service_cidr: 10.10.20.0/24
+
+  tasks:
+    - name: Ensure we have join token from master
+      set_fact:
+        join_token: "{{ hostvars[master_host].rke2_join_token }}"
+      failed_when: join_token is not defined or join_token | length == 0
+
+    - name: Write worker config.yaml
+      copy:
+        dest: /etc/rancher/rke2/config.yaml
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          server: https://{{ hostvars[master_host][master_ip_var] }}:9345
+          token: "{{ join_token }}"
+          node-ip: {{ hostvars[inventory_hostname][node_ip_var] }}
+          cni: {{ cni_name }}
+          cluster-cidr: {{ cluster_cidr }}
+          service-cidr: {{ service_cidr }}
+
+    - name: Enable and start rke2-agent
+      systemd:
+        name: rke2-agent
+        enabled: yes
+        state: started
+    - name: Check rke2 installed
+      stat:
+        path: /usr/local/bin/rke2
+      register: rke2_bin
+
+    - name: Install rke2
+      copy:
+        src: "{{ rke2_stage_dir }}/bin/rke2"
+        dest: /usr/local/bin/rke2
+        remote_src: yes
+        mode: "0755"
+      when: not rke2_bin.stat.exists
+
+    - name: Skip install
+      debug:
+        msg: "RKE2 was installed. Skip !"
+      when: rke2_bin.stat.exists
